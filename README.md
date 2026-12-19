@@ -134,3 +134,7 @@ mode the avatar speaks via LiveKit data-channel events on topic
 - Billing granularity unverified: a 6 s FULL session cost 0 credits;
   what a 61 s or full 2-min session costs was not measured (would burn
   ~2–4 of the 10 monthly free credits).
+
+---
+
+© Rich Gang AI Productions. Public viewing is not a license: this repository carries no open-source license and grants no rights to use, copy, modify, or commercialise the code, characters, world, or artwork. All rights reserved.
