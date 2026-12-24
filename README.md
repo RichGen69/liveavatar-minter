@@ -56,6 +56,18 @@ Room origin at deploy time.
 
 Unmapped seats return HTTP 404 with the mapped seat list.
 
+### Abuse caps + shutdown (RGAP round 2)
+
+Global fixed-window rate limits protect the provider account even in
+open (no-bearer) mode: launches 60/min, other POSTs 300/min, GETs
+240/min; at most 64 active sessions and 16 concurrent launches
+(HTTP 429 + `Retry-After` beyond that). On SIGTERM/SIGINT the server
+stops accepting, best-effort stops every session it minted (bounded
+8s), then force-closes lingering sockets — a deploy cannot leave
+avatars burning credits or hang on keep-alive connections. Set
+`MINTER_BEARER_TOKEN` (long random, ≥16 chars) on the deploy host;
+the server warns at boot when it is unset or short.
+
 ## Seat → avatar map (`seats.json`)
 
 Only ids verified ACTIVE via `GET /v1/avatars/public` on 2026-12-12
