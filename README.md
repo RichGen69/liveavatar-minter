@@ -137,4 +137,6 @@ mode the avatar speaks via LiveKit data-channel events on topic
 
 ---
 
-© Rich Gang AI Productions. Public viewing is not a license: this repository carries no open-source license and grants no rights to use, copy, modify, or commercialise the code, characters, world, or artwork. All rights reserved.
+## Rights reserved
+
+© Rich Gang AI Productions. All rights reserved. Viewing this repository grants no right to use the code, IP, characters, brand, or artwork. Those rights transfer only through a sale.
