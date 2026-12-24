@@ -1,1 +1,14 @@
-{"description":"Server-side HeyGen LiveAvatar session minter for the Rich Gang AI Collective Council. Mints FULL session tokens and starts LiveKit sessions server-side; the session_token never leaves the server.","engines":{"node":">=20"},"name":"liveavatar-minter","private":true,"scripts":{"start":"node server.js"},"type":"module","version":"1.0.0"}
+{
+  "description": "Server-side HeyGen LiveAvatar session minter for the Rich Gang AI Collective Council. Mints FULL session tokens and starts LiveKit sessions server-side; the session_token never leaves the server.",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "liveavatar-minter",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test server.test.js"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

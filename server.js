@@ -39,10 +39,17 @@
 // below — free text is rejected with HTTP 422.
 
 import http from "node:http";
+import { timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = (() => { const n = Number(process.env.PORT || 3000);
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : 3000; })();
+// Optional fail-closed bearer for POST routes: set MINTER_BEARER_TOKEN on the
+// deploy host and clients must send Authorization: Bearer <token>. Unset =
+// legacy open mode (CORS + session-ownership checks still apply).
+const MINTER_BEARER = process.env.MINTER_BEARER_TOKEN || "";
 const LIVEAVATAR_BASE = "https://api.liveavatar.com";
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
@@ -50,6 +57,9 @@ const AUTHD_SOCKET = process.env.JARVIS_AUTHD_SOCK || "/run/hatch/auth/authd.soc
 const AVATAR_CACHE_TTL_MS = 10 * 60 * 1000;
 
 const seats = JSON.parse(readFileSync(new URL("./seats.json", import.meta.url), "utf-8"));
+if (!seats?.sandbox?.avatar_id || !seats?.context?.id || typeof seats.seats !== "object") {
+  throw new Error("seats.json malformed: sandbox.avatar_id, context.id and seats{} are required");
+}
 
 const CORS_ORIGINS = new Set(
   (process.env.CORS_ORIGINS ||
@@ -59,9 +69,10 @@ const CORS_ORIGINS = new Set(
     .filter(Boolean),
 );
 
-// In-memory session store: session_id -> { sessionToken, seat, avatarId, sandbox, createdAt }.
-// The sessionToken is held ONLY so the server can act on the session later
-// (e.g. a Bearer-auth stop fallback). It is never returned to any client.
+// Ownership registry: session_id -> { seat, avatarId, sandbox, createdAt }.
+// The session_token is deliberately NOT stored (stop/keep-alive use
+// X-API-KEY); the registry exists so keep-alive/stop only act on sessions
+// this server minted — no stopping arbitrary session_ids.
 const sessions = new Map();
 function pruneSessions() {
   const now = Date.now();
@@ -176,18 +187,25 @@ async function liveavatar(path, { method = "GET", body = null, bearer = null } =
 // ---------------------------------------------------------------------------
 
 let avatarCache = { at: 0, list: [] };
+let avatarInflight = null;
 
 async function listAvatars() {
   if (Date.now() - avatarCache.at < AVATAR_CACHE_TTL_MS && avatarCache.list.length) {
     return avatarCache.list;
   }
+  if (avatarInflight) return avatarInflight;
+  avatarInflight = fetchAvatars().finally(() => { avatarInflight = null; });
+  return avatarInflight;
+}
+
+async function fetchAvatars() {
   const out = [];
   let page = 1;
   for (;;) {
     const { data } = await liveavatar(`/v1/avatars/public?page=${page}&page_size=100`);
     if (data.code !== 1000) throw new Error(`avatars list failed: ${data.message || data.code}`);
-    out.push(...(data.data.results || []));
-    if (!data.data.next || page >= 10) break;
+    out.push(...(data.data?.results || []));
+    if (!data.data?.next || page >= 10) break;
     page += 1;
   }
   avatarCache = { at: Date.now(), list: out };
@@ -209,7 +227,7 @@ function publicAvatar(a) {
 
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { "Content-Type": "application/json" });
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
   res.end(body);
 }
 
@@ -220,37 +238,66 @@ function applyCors(req, res) {
     res.setHeader("Vary", "Origin");
   }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
+    const ct = String(req.headers["content-type"] || "");
+    if (ct && !ct.toLowerCase().startsWith("application/json")) {
+      req.destroy();
+      return reject(Object.assign(new Error("content-type must be application/json"), { status: 415 }));
+    }
     const chunks = [];
+    let size = 0;
+    const timer = setTimeout(() => { req.destroy(); reject(Object.assign(new Error("body timeout"), { status: 408 })); }, 10_000);
     req.on("data", (c) => {
+      size += c.length;
+      if (size > 64 * 1024) {
+        clearTimeout(timer);
+        req.destroy();
+        return reject(Object.assign(new Error("body too large"), { status: 413 }));
+      }
       chunks.push(c);
-      if (Buffer.concat(chunks).length > 64 * 1024) reject(new Error("body too large"));
     });
     req.on("end", () => {
+      clearTimeout(timer);
       const raw = Buffer.concat(chunks).toString("utf-8");
       if (!raw) return resolve({});
       try {
-        resolve(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return reject(Object.assign(new Error("JSON object expected"), { status: 400 }));
+        }
+        resolve(parsed);
       } catch {
-        reject(new Error("invalid JSON body"));
+        reject(Object.assign(new Error("invalid JSON body"), { status: 400 }));
       }
     });
-    req.on("error", reject);
+    req.on("error", (e) => { clearTimeout(timer); reject(e); });
   });
 }
 
+function bearerOk(req) {
+  if (!MINTER_BEARER) return true; // legacy open mode, see MINTER_BEARER_TOKEN note
+  const h = String(req.headers.authorization || "");
+  const provided = /^bearer /i.test(h) ? h.slice(7) : "";
+  const a = Buffer.from(provided), b = Buffer.from(MINTER_BEARER);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+const cleanLog = (v) => String(v).replace(/[^\x20-\x7e]/g, "?").slice(0, 120);
+
 function log(req, status, extra = "") {
   // Never log headers, bodies, keys, surrogates or tokens.
-  console.log(`${new Date().toISOString()} ${req.method} ${req.url} -> ${status}${extra}`);
+  console.log(`${new Date().toISOString()} ${req.method} ${cleanLog(String(req.url).split("?")[0])} -> ${status}${cleanLog(extra)}`);
 }
 
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
+
+let healthCache = { at: 0, body: null };
 
 const server = http.createServer(async (req, res) => {
   applyCors(req, res);
@@ -261,16 +308,23 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     const url = new URL(req.url, "http://localhost");
+    if (req.method === "POST" && !bearerOk(req)) {
+      log(req, 401);
+      return sendJson(res, 401, { error: "unauthorized" });
+    }
 
     if (req.method === "GET" && url.pathname === "/api/health") {
+      if (Date.now() - healthCache.at < 30_000) return sendJson(res, 200, healthCache.body);
       try {
         const { data } = await liveavatar("/v1/avatars/public?page=1&page_size=1");
         const ok = data.code === 1000;
         log(req, 200);
-        return sendJson(res, 200, { ok, liveavatar: ok ? "reachable" : "down", key_source: keySource() });
+        healthCache = { at: Date.now(), body: { ok, liveavatar: ok ? "reachable" : "down", key_source: keySource() } };
+        return sendJson(res, 200, healthCache.body);
       } catch (e) {
         log(req, 200, ` (liveavatar down: ${e.message})`);
-        return sendJson(res, 200, { ok: true, liveavatar: "down", key_source: keySource() });
+        healthCache = { at: Date.now(), body: { ok: true, liveavatar: "down", key_source: keySource() } };
+        return sendJson(res, 200, healthCache.body);
       }
     }
 
@@ -322,23 +376,30 @@ const server = http.createServer(async (req, res) => {
         log(req, 502, ` (mint failed: ${mint.data.message || mint.data.code})`);
         return sendJson(res, 502, { error: "liveavatar mint failed", detail: mint.data.message || String(mint.data.code) });
       }
-      const sessionId = mint.data.data.session_id;
-      const sessionToken = mint.data.data.session_token;
-      sessions.set(sessionId, {
-        sessionToken,
-        seat: seatName,
-        avatarId: seatCfg.avatar_id,
-        sandbox,
-        createdAt: Date.now(),
-      });
+      const sessionId = mint.data.data?.session_id;
+      const sessionToken = mint.data.data?.session_token;
+      if (!sessionId || !sessionToken) {
+        log(req, 502, " (mint returned no session)");
+        return sendJson(res, 502, { error: "liveavatar mint failed", detail: "no session in response" });
+      }
+      sessions.set(sessionId, { seat: seatName, avatarId: seatCfg.avatar_id, sandbox, createdAt: Date.now() });
       // Start with the session token (Bearer). Returns the LiveKit creds.
-      const start = await liveavatar("/v1/sessions/start", { method: "POST", bearer: sessionToken });
+      let start;
+      try {
+        start = await liveavatar("/v1/sessions/start", { method: "POST", bearer: sessionToken });
+      } catch (e) {
+        sessions.delete(sessionId);
+        // Best-effort upstream stop so a minted-but-unstarted session cannot burn credits.
+        await liveavatar("/v1/sessions/stop", { method: "POST", body: { session_id: sessionId, reason: "SERVER_ERROR" } }).catch(() => {});
+        throw e;
+      }
       if (start.data.code !== 1000) {
         sessions.delete(sessionId);
+        await liveavatar("/v1/sessions/stop", { method: "POST", body: { session_id: sessionId, reason: "SERVER_ERROR" } }).catch(() => {});
         log(req, 502, ` (start failed: ${start.data.message || start.data.code})`);
         return sendJson(res, 502, { error: "liveavatar start failed", detail: start.data.message || String(start.data.code) });
       }
-      const d = start.data.data;
+      const d = start.data.data || {};
       log(req, 200, ` (seat ${seatName} session ${sessionId} sandbox=${sandbox})`);
       // NOTE: session_token is deliberately NOT in this response.
       return sendJson(res, 200, {
@@ -357,6 +418,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const sessionId = String(body.session_id || "");
       if (!sessionId) return sendJson(res, 400, { error: "session_id required" });
+      if (!sessions.has(sessionId)) return sendJson(res, 404, { error: "unknown session" });
       const ka = await liveavatar("/v1/sessions/keep-alive", {
         method: "POST",
         body: { session_id: sessionId },
@@ -373,6 +435,7 @@ const server = http.createServer(async (req, res) => {
       const sessionId = String(body.session_id || "");
       const reason = String(body.reason || "USER_CLOSED").toUpperCase();
       if (!sessionId) return sendJson(res, 400, { error: "session_id required" });
+      if (!sessions.has(sessionId)) return sendJson(res, 404, { error: "unknown session" });
       if (!STOP_REASONS.has(reason)) {
         return sendJson(res, 400, { error: `invalid reason '${reason}'`, valid_reasons: [...STOP_REASONS] });
       }
@@ -392,11 +455,19 @@ const server = http.createServer(async (req, res) => {
     log(req, 404);
     return sendJson(res, 404, { error: "not found" });
   } catch (e) {
-    log(req, 500, ` (${e.message})`);
-    return sendJson(res, 500, { error: "internal error", detail: e.message });
+    const status = Number.isInteger(e.status) ? e.status : 500;
+    log(req, status, ` (${e.message})`);
+    return sendJson(res, status, { error: status === 500 ? "internal error" : e.message });
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`liveavatar-minter listening on :${PORT} (key source: ${keySource()})`);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  server.listen(PORT, () => {
+    console.log(`liveavatar-minter listening on :${PORT} (key source: ${keySource()})`);
+  });
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => server.close(() => process.exit(0)));
+  }
+}
+
+export { server, readBody, bearerOk, cleanLog, sessions };
